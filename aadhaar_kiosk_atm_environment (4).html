@@ -1239,85 +1239,343 @@
     0x3f2e22  // Chestnut brown
   ];
 
-  // 1. Procedural Reference Candy-Striped / Pinstriped Dress Shirt Texture
-  function createStripedDressShirtTexture(stripeColor = '#9f1239', baseColor = '#ffffff') {
+  // Helper: Build Tangent-Space Normal Texture from float height buffer (size x size)
+  function heightFieldToNormalTexture(heights, size, strength = 2.0, repeat = 1) {
     const canvas = document.createElement('canvas');
-    canvas.width = 512;
-    canvas.height = 512;
+    canvas.width = size;
+    canvas.height = size;
     const ctx = canvas.getContext('2d');
+    const img = ctx.createImageData(size, size);
+    const data = img.data;
 
-    // Crisp white / cream shirt background
-    ctx.fillStyle = baseColor;
-    ctx.fillRect(0, 0, 512, 512);
-
-    // Fine candy stripes (Matching reference photo's vertical burgundy/navy stripes)
-    ctx.fillStyle = stripeColor;
-    for (let x = 0; x < 512; x += 12) {
-      ctx.fillRect(x, 0, 1.8, 512);
-      // Secondary hairline stripe
-      ctx.fillStyle = 'rgba(71, 85, 105, 0.28)';
-      ctx.fillRect(x + 4, 0, 1.0, 512);
-      ctx.fillStyle = stripeColor;
+    for (let y = 0; y < size; y++) {
+      const ym = (y - 1 + size) % size;
+      const yp = (y + 1) % size;
+      for (let x = 0; x < size; x++) {
+        const xm = (x - 1 + size) % size;
+        const xp = (x + 1) % size;
+        const dx = (heights[y * size + xp] - heights[y * size + xm]) * strength;
+        const dy = (heights[yp * size + x] - heights[ym * size + x]) * strength;
+        let nx = -dx, ny = -dy, nz = 1.0;
+        const inv = 1.0 / Math.hypot(nx, ny, nz);
+        const i = (y * size + x) * 4;
+        data[i]     = Math.round((nx * inv * 0.5 + 0.5) * 255);
+        data[i + 1] = Math.round((ny * inv * 0.5 + 0.5) * 255);
+        data[i + 2] = Math.round((nz * inv * 0.5 + 0.5) * 255);
+        data[i + 3] = 255;
+      }
     }
-
-    // Fine woven cotton oxford grid
-    ctx.fillStyle = 'rgba(0, 0, 0, 0.035)';
-    for (let y = 0; y < 512; y += 4) {
-      ctx.fillRect(0, y, 512, 1.0);
-    }
-
-    // Natural shirt crease highlights & shadows
-    for (let f = 0; f < 5; f++) {
-      const fy = f * 95 + 40;
-      const foldGrad = ctx.createLinearGradient(0, fy, 0, fy + 32);
-      foldGrad.addColorStop(0, 'rgba(0, 0, 0, 0.10)');
-      foldGrad.addColorStop(0.5, 'rgba(255, 255, 255, 0.07)');
-      foldGrad.addColorStop(1, 'rgba(0, 0, 0, 0.0)');
-      ctx.fillStyle = foldGrad;
-      ctx.fillRect(0, fy, 512, 32);
-    }
-
+    ctx.putImageData(img, 0, 0);
     const tex = new THREE.CanvasTexture(canvas);
     tex.wrapS = THREE.RepeatWrapping;
     tex.wrapT = THREE.RepeatWrapping;
-    tex.repeat.set(2, 2);
+    tex.repeat.set(repeat, repeat);
     return tex;
   }
 
-  // 2. Procedural Reference Tailored Charcoal/Slate Trousers Texture
+  // Shared PBR map caches to preserve GPU memory across citizens
+  const _shirtMapCache = new Map();
+  const _trouserMapCache = new Map();
+  const _leatherMapCache = new Map();
+  let _sockMapsCache = null;
+
+  // 1. Paired PBR Dress Shirt Texture Suite (Albedo + Normal + Roughness)
+  function createStripedDressShirtTexture(style = 'burgundy_pinstripe', baseColor = '#ffffff') {
+    const cacheKey = `${style}_${baseColor}`;
+    if (_shirtMapCache.has(cacheKey)) return _shirtMapCache.get(cacheKey);
+
+    const size = 512;
+    const colCanvas = document.createElement('canvas');
+    colCanvas.width = size; colCanvas.height = size;
+    const ctx = colCanvas.getContext('2d');
+
+    const rghCanvas = document.createElement('canvas');
+    rghCanvas.width = size; rghCanvas.height = size;
+    const rCtx = rghCanvas.getContext('2d');
+
+    // Determine palette & weave per garment style
+    let bg = baseColor || '#ffffff';
+    let stripeA = null, stripeB = null, isCheck = false, weaveContrast = 0.045;
+    if (style === 'burgundy_pinstripe' || style.startsWith('#9f')) {
+      bg = baseColor || '#fcfaf7';
+      stripeA = '#881337';
+      stripeB = 'rgba(71, 85, 105, 0.36)';
+    } else if (style === 'navy_pinstripe') {
+      bg = baseColor || '#f8fafc';
+      stripeA = '#1e3a8a';
+      stripeB = 'rgba(100, 116, 139, 0.28)';
+    } else if (style === 'sky_oxford') {
+      bg = '#dbeafe';
+      weaveContrast = 0.07;
+    } else if (style === 'steel_oxford') {
+      bg = '#e2e8f0';
+      weaveContrast = 0.065;
+    } else if (style === 'ivory_poplin') {
+      bg = '#fef9e7';
+      weaveContrast = 0.04;
+    } else if (style === 'officer_slate') {
+      bg = '#cbd5e1';
+      weaveContrast = 0.06;
+    } else if (style === 'micro_check') {
+      bg = '#f1f5f9';
+      stripeA = 'rgba(30, 58, 138, 0.22)';
+      stripeB = 'rgba(51, 65, 85, 0.16)';
+      isCheck = true;
+    } else {
+      stripeA = style;
+    }
+
+    ctx.fillStyle = bg;
+    ctx.fillRect(0, 0, size, size);
+
+    // Base soft matte cotton roughness (0.76 - 0.88)
+    rCtx.fillStyle = 'rgb(208, 208, 208)';
+    rCtx.fillRect(0, 0, size, size);
+
+    const heights = new Float32Array(size * size);
+
+    // Fine 2x2 Oxford basket-weave height + subtle yarn modulation
+    for (let y = 0; y < size; y++) {
+      for (let x = 0; x < size; x++) {
+        const warp = Math.sin((x / 2.0) * Math.PI);
+        const weft = Math.sin((y / 2.0) * Math.PI);
+        const phase = ((Math.floor(x / 2) + Math.floor(y / 2)) & 1) ? 0.5 : -0.5;
+        let h = 0.16 * warp * phase + 0.16 * weft * (-phase);
+        // Organic gentle fabric drape waves (subtle diagonal tension creases)
+        h += 0.32 * Math.sin(x * 0.025 + y * 0.012) * Math.cos(y * 0.030);
+        h += 0.18 * Math.sin(x * 0.06 - y * 0.045);
+        heights[y * size + x] = h;
+      }
+    }
+
+    // Subtle warp/weft thread shading on albedo & roughness
+    ctx.fillStyle = `rgba(15, 23, 42, ${weaveContrast * 0.55})`;
+    rCtx.fillStyle = 'rgb(220, 220, 220)';
+    for (let i = 0; i < size; i += 2) {
+      if ((i & 2) === 0) {
+        ctx.fillRect(i, 0, 1, size);
+        rCtx.fillRect(i, 0, 1, size);
+      } else {
+        ctx.fillRect(0, i, size, 1);
+      }
+    }
+
+    // Crisp Stripes / Tattersall Micro-Check
+    if (stripeA) {
+      const step = isCheck ? 16 : 9;
+      ctx.fillStyle = stripeA;
+      for (let x = 0; x < size; x += step) {
+        ctx.fillRect(x, 0, isCheck ? 1.2 : 1.4, size);
+        if (stripeB) {
+          ctx.fillStyle = stripeB;
+          if (!isCheck) ctx.fillRect(x + 3.5, 0, 0.9, size);
+          else ctx.fillRect(0, x, size, 1.1);
+          ctx.fillStyle = stripeA;
+        }
+      }
+    }
+
+    // Center placket double-needle top-stitching relief (u ~ 0.484 & 0.516 -> x ~ 248 & 264)
+    for (const sx of [247, 265]) {
+      for (let y = 0; y < size; y += 6) {
+        for (let dy = 0; dy < 3; dy++) {
+          const yy = (y + dy) % size;
+          heights[yy * size + sx] += 0.45;
+          heights[yy * size + sx + 1] -= 0.25;
+        }
+      }
+      ctx.fillStyle = 'rgba(0, 0, 0, 0.08)';
+      ctx.fillRect(sx, 0, 1, size);
+    }
+
+    // Soft natural drape fold shading
+    for (let f = 0; f < 5; f++) {
+      const fy = f * 102 + 28;
+      const g = ctx.createLinearGradient(0, fy, 0, fy + 34);
+      g.addColorStop(0, 'rgba(0, 0, 0, 0.045)');
+      g.addColorStop(0.5, 'rgba(255, 255, 255, 0.04)');
+      g.addColorStop(1, 'rgba(0, 0, 0, 0.0)');
+      ctx.fillStyle = g;
+      ctx.fillRect(0, fy, size, 34);
+    }
+
+    const map = new THREE.CanvasTexture(colCanvas);
+    map.encoding = THREE.sRGBEncoding;
+    map.wrapS = THREE.RepeatWrapping;
+    map.wrapT = THREE.RepeatWrapping;
+    map.anisotropy = 4;
+
+    const normalMap = heightFieldToNormalTexture(heights, size, 1.8, 1);
+    const roughnessMap = new THREE.CanvasTexture(rghCanvas);
+    roughnessMap.wrapS = THREE.RepeatWrapping;
+    roughnessMap.wrapT = THREE.RepeatWrapping;
+
+    const bundle = { map, normalMap, roughnessMap };
+    _shirtMapCache.set(cacheKey, bundle);
+    return bundle;
+  }
+
+  // 2. Paired PBR Formal Trouser Wool/Twill Texture Suite (Albedo + Normal + Roughness)
   function createOfficePantsTexture(colorHex = 0x475569) {
-    const canvas = document.createElement('canvas');
-    canvas.width = 512;
-    canvas.height = 512;
-    const ctx = canvas.getContext('2d');
+    if (_trouserMapCache.has(colorHex)) return _trouserMapCache.get(colorHex);
+
+    const size = 512;
+    const colCanvas = document.createElement('canvas');
+    colCanvas.width = size; colCanvas.height = size;
+    const ctx = colCanvas.getContext('2d');
+
+    const rghCanvas = document.createElement('canvas');
+    rghCanvas.width = size; rghCanvas.height = size;
+    const rCtx = rghCanvas.getContext('2d');
 
     const col = new THREE.Color(colorHex);
     ctx.fillStyle = col.getStyle();
-    ctx.fillRect(0, 0, 512, 512);
+    ctx.fillRect(0, 0, size, size);
 
-    // Formal diagonal wool-blend twill weave
-    ctx.strokeStyle = 'rgba(255, 255, 255, 0.09)';
+    // Matte worsted wool base roughness (~0.83)
+    rCtx.fillStyle = 'rgb(214, 214, 214)';
+    rCtx.fillRect(0, 0, size, size);
+
+    const heights = new Float32Array(size * size);
+
+    // 2x2 Diagonal Worsted Gabardine Twill + Micro Melange Yarn Flecks
+    for (let y = 0; y < size; y++) {
+      for (let x = 0; x < size; x++) {
+        const twill = Math.sin(((x + y) / 3.0) * Math.PI);
+        const wrinkle = 0.25 * Math.sin(y * 0.045 + Math.sin(x * 0.03)) + 0.14 * Math.cos(x * 0.035 - y * 0.06);
+        heights[y * size + x] = 0.26 * twill + wrinkle;
+      }
+    }
+
+    // Subtle wool twill diagonal highlights & heather grain
+    ctx.strokeStyle = 'rgba(255, 255, 255, 0.045)';
     ctx.lineWidth = 1.0;
-    for (let i = -512; i < 1024; i += 6) {
+    for (let i = -size; i < size * 2; i += 4) {
       ctx.beginPath();
       ctx.moveTo(i, 0);
-      ctx.lineTo(i + 512, 512);
+      ctx.lineTo(i + size, size);
+      ctx.stroke();
+    }
+    ctx.strokeStyle = 'rgba(0, 0, 0, 0.07)';
+    for (let i = -size; i < size * 2; i += 4) {
+      ctx.beginPath();
+      ctx.moveTo(i + 2, 0);
+      ctx.lineTo(i + 2 + size, size);
       ctx.stroke();
     }
 
-    // Center sharp pressed crease
-    const creaseGrad = ctx.createLinearGradient(230, 0, 280, 0);
-    creaseGrad.addColorStop(0, 'rgba(0, 0, 0, 0.22)');
-    creaseGrad.addColorStop(0.5, 'rgba(255, 255, 255, 0.14)');
-    creaseGrad.addColorStop(1, 'rgba(0, 0, 0, 0.0)');
-    ctx.fillStyle = creaseGrad;
-    ctx.fillRect(230, 0, 50, 512);
+    // Crisp Pressed Front & Back Trouser Creases (slightly smoother burnish along crease line)
+    for (const cx of [140, 372]) {
+      const cg = ctx.createLinearGradient(cx - 14, 0, cx + 14, 0);
+      cg.addColorStop(0, 'rgba(0, 0, 0, 0.0)');
+      cg.addColorStop(0.45, 'rgba(0, 0, 0, 0.14)');
+      cg.addColorStop(0.5, 'rgba(255, 255, 255, 0.10)');
+      cg.addColorStop(0.55, 'rgba(0, 0, 0, 0.14)');
+      cg.addColorStop(1, 'rgba(0, 0, 0, 0.0)');
+      ctx.fillStyle = cg;
+      ctx.fillRect(cx - 14, 0, 28, size);
 
-    const tex = new THREE.CanvasTexture(canvas);
-    tex.wrapS = THREE.RepeatWrapping;
-    tex.wrapT = THREE.RepeatWrapping;
-    tex.repeat.set(2, 2);
-    return tex;
+      rCtx.fillStyle = 'rgb(180, 180, 180)';
+      rCtx.fillRect(cx - 4, 0, 8, size);
+    }
+
+    const map = new THREE.CanvasTexture(colCanvas);
+    map.encoding = THREE.sRGBEncoding;
+    map.wrapS = THREE.RepeatWrapping;
+    map.wrapT = THREE.RepeatWrapping;
+    map.anisotropy = 4;
+
+    const normalMap = heightFieldToNormalTexture(heights, size, 1.9, 1);
+    const roughnessMap = new THREE.CanvasTexture(rghCanvas);
+    roughnessMap.wrapS = THREE.RepeatWrapping;
+    roughnessMap.wrapT = THREE.RepeatWrapping;
+
+    const bundle = { map, normalMap, roughnessMap };
+    _trouserMapCache.set(colorHex, bundle);
+    return bundle;
+  }
+
+  // 3. Paired PBR Calfskin Leather Texture Suite (Shoes & Belt)
+  function createLeatherMaterialMaps(colorHex = 0x18181b) {
+    if (_leatherMapCache.has(colorHex)) return _leatherMapCache.get(colorHex);
+
+    const size = 256;
+    const colCanvas = document.createElement('canvas');
+    colCanvas.width = size; colCanvas.height = size;
+    const ctx = colCanvas.getContext('2d');
+
+    const rghCanvas = document.createElement('canvas');
+    rghCanvas.width = size; rghCanvas.height = size;
+    const rCtx = rghCanvas.getContext('2d');
+
+    const col = new THREE.Color(colorHex);
+    ctx.fillStyle = col.getStyle();
+    ctx.fillRect(0, 0, size, size);
+
+    // Subtle burnishing gradient (polished cap toe & heel, slightly more matte flex vamp)
+    const pat = ctx.createLinearGradient(0, 0, 0, size);
+    pat.addColorStop(0.0, 'rgba(255, 255, 255, 0.06)');
+    pat.addColorStop(0.55, 'rgba(0, 0, 0, 0.08)');
+    pat.addColorStop(0.85, 'rgba(255, 255, 255, 0.08)');
+    pat.addColorStop(1.0, 'rgba(255, 255, 255, 0.12)');
+    ctx.fillStyle = pat;
+    ctx.fillRect(0, 0, size, size);
+
+    const rGrad = rCtx.createLinearGradient(0, 0, 0, size);
+    rGrad.addColorStop(0.0, 'rgb(75, 75, 75)');   // Heel shine
+    rGrad.addColorStop(0.55, 'rgb(112, 112, 112)'); // Flex vamp slightly duller
+    rGrad.addColorStop(0.88, 'rgb(64, 64, 64)');   // Cap-toe burnished polish
+    rCtx.fillStyle = rGrad;
+    rCtx.fillRect(0, 0, size, size);
+
+    const heights = new Float32Array(size * size);
+    for (let y = 0; y < size; y++) {
+      for (let x = 0; x < size; x++) {
+        // Fine leather pore pebble micro-texture
+        const n = Math.sin(x * 0.73 + Math.cos(y * 0.61) * 2.0) * Math.cos(y * 0.81 - Math.sin(x * 0.53) * 1.8);
+        // Subtle cap-toe seam crease near v ~ 0.75 (y ~ 192)
+        const seam = Math.abs(y - 190) < 2 ? -0.55 : 0.0;
+        heights[y * size + x] = 0.22 * n + seam;
+      }
+    }
+
+    const map = new THREE.CanvasTexture(colCanvas);
+    map.encoding = THREE.sRGBEncoding;
+    map.wrapS = THREE.RepeatWrapping;
+    map.wrapT = THREE.RepeatWrapping;
+
+    const normalMap = heightFieldToNormalTexture(heights, size, 1.5, 1);
+    const roughnessMap = new THREE.CanvasTexture(rghCanvas);
+    roughnessMap.wrapS = THREE.RepeatWrapping;
+    roughnessMap.wrapT = THREE.RepeatWrapping;
+
+    const bundle = { map, normalMap, roughnessMap };
+    _leatherMapCache.set(colorHex, bundle);
+    return bundle;
+  }
+
+  // 4. Ribbed Formal Dress Sock Maps
+  function getDressSockMaps() {
+    if (_sockMapsCache) return _sockMapsCache;
+    const size = 128;
+    const colCanvas = document.createElement('canvas');
+    colCanvas.width = size; colCanvas.height = size;
+    const ctx = colCanvas.getContext('2d');
+    ctx.fillStyle = '#14161a';
+    ctx.fillRect(0, 0, size, size);
+    const heights = new Float32Array(size * size);
+    for (let y = 0; y < size; y++) {
+      for (let x = 0; x < size; x++) {
+        heights[y * size + x] = 0.35 * Math.sin(x * 0.9);
+      }
+    }
+    const map = new THREE.CanvasTexture(colCanvas);
+    map.encoding = THREE.sRGBEncoding;
+    map.wrapS = THREE.RepeatWrapping;
+    map.wrapT = THREE.RepeatWrapping;
+    const normalMap = heightFieldToNormalTexture(heights, size, 1.4, 2);
+    _sockMapsCache = { map, normalMap };
+    return _sockMapsCache;
   }
 
   // Asynchronous Loader for Rigged GLB Human Characters
@@ -1369,17 +1627,19 @@
     }
   }
 
-  // Work Attire Character Factory with Full-Length Trousers & Dress Shoes
+  // Work Attire Character Factory using Rigged PBR SkinnedMeshes
   function createTurfPerson(config) {
     const {
       x = 0, z = 0, rotY = 0,
       height = 1.76,
-      shirtStripe = '#9f1239', // Burgundy pinstripe from reference
-      shirtBase = '#ffffff',   // White base from reference
-      trouserColor = 0x475569, // Charcoal slate grey from reference
-      shoeColor = 0x18181b,    // Polished black leather dress shoes
-      skin = 0,                // Light warm complexion (matching reference)
-      hair = 0,                // Ash/salt-and-pepper (matching reference)
+      shirtStyle = 'burgundy_pinstripe',
+      shirtBase = '#ffffff',
+      trouserColor = 0x44464b,
+      shoeColor = 0x16161a,
+      beltColor = 0x26160d,
+      buckleColor = 0xd4d4d8,
+      skin = 0,
+      hair = 0,
       anim = "Idle",
       speed = 0,
       path = null,
@@ -1391,10 +1651,9 @@
       return null;
     }
 
-    // Clone the skeletal hierarchy properly with full skeleton bone rebinding
+    // Clone skeletal hierarchy cleanly & rebind all skinned garment meshes
     const charRoot = cloneSkinnedCharacter(gltfPlayerBase);
 
-    // Accurate human scale calibration
     const nativeH = gltfPlayerBase.userData.nativeHeight || 1.76;
     const targetScale = height / nativeH;
     charRoot.scale.setScalar(targetScale);
@@ -1404,49 +1663,83 @@
     const skinRGB = TURF_SKIN_PALETTE[skin % TURF_SKIN_PALETTE.length];
     const hairColorHex = TURF_HAIR_PALETTE[hair % TURF_HAIR_PALETTE.length];
 
-    // Professional PBR Materials
-    const shirtTex = createStripedDressShirtTexture(shirtStripe, shirtBase);
-    const trousersTex = createOfficePantsTexture(trouserColor);
-
-    const pantsMat = new THREE.MeshStandardMaterial({
-      map: trousersTex,
-      roughness: 0.68,
-      metalness: 0.02
+    // Paired PBR Material Sets (Color + Normal + Roughness) with skinning: true for r128 skeletal deformation!
+    const shirtMaps = createStripedDressShirtTexture(shirtStyle, shirtBase);
+    const shirtMat = new THREE.MeshStandardMaterial({
+      map: shirtMaps.map,
+      normalMap: shirtMaps.normalMap,
+      normalScale: new THREE.Vector2(0.55, 0.55),
+      roughnessMap: shirtMaps.roughnessMap,
+      roughness: 0.90,
+      metalness: 0.02,
+      skinning: true
     });
 
-    const shoeLeatherMat = new THREE.MeshStandardMaterial({
-      color: shoeColor,
-      roughness: 0.26,
-      metalness: 0.22
+    const trouserMaps = createOfficePantsTexture(trouserColor);
+    const trouserMat = new THREE.MeshStandardMaterial({
+      map: trouserMaps.map,
+      normalMap: trouserMaps.normalMap,
+      normalScale: new THREE.Vector2(0.65, 0.65),
+      roughnessMap: trouserMaps.roughnessMap,
+      roughness: 0.92,
+      metalness: 0.01,
+      skinning: true
     });
 
-    const soleMat = new THREE.MeshStandardMaterial({
-      color: 0x09090b,
-      roughness: 0.85
+    const shoeMaps = createLeatherMaterialMaps(shoeColor);
+    const shoeUpperMat = new THREE.MeshStandardMaterial({
+      map: shoeMaps.map,
+      normalMap: shoeMaps.normalMap,
+      normalScale: new THREE.Vector2(0.45, 0.45),
+      roughnessMap: shoeMaps.roughnessMap,
+      roughness: 0.85,
+      metalness: 0.12,
+      skinning: true
     });
 
-    const beltLeatherMat = new THREE.MeshStandardMaterial({
-      color: 0x271911, // Dark brown leather belt from reference
-      roughness: 0.38,
-      metalness: 0.12
+    const shoeSoleMat = new THREE.MeshStandardMaterial({
+      color: 0x101013,
+      roughness: 0.86,
+      metalness: 0.04,
+      skinning: true
+    });
+
+    const beltMaps = createLeatherMaterialMaps(beltColor);
+    const beltMat = new THREE.MeshStandardMaterial({
+      map: beltMaps.map,
+      normalMap: beltMaps.normalMap,
+      normalScale: new THREE.Vector2(0.40, 0.40),
+      roughnessMap: beltMaps.roughnessMap,
+      roughness: 0.88,
+      metalness: 0.08,
+      skinning: true
     });
 
     const buckleMat = new THREE.MeshStandardMaterial({
-      color: 0xd4d4d8, // Metal prong buckle from reference
-      metalness: 0.92,
-      roughness: 0.18
+      color: buckleColor,
+      metalness: 0.90,
+      roughness: 0.22,
+      skinning: true
     });
 
-    // Node & Bone Trackers
-    let spineNode = null;
-    let hipsNode = null;
-    let leftUpLegBone = null;
-    let rightUpLegBone = null;
-    let leftLegBone = null;
-    let rightLegBone = null;
-    let leftFootBone = null;
-    let rightFootBone = null;
-    let leftHandNode = null;
+    const buttonMat = new THREE.MeshStandardMaterial({
+      color: 0xf4f1ea,
+      roughness: 0.24,
+      metalness: 0.06,
+      skinning: true
+    });
+
+    const sockMaps = getDressSockMaps();
+    const sockMat = new THREE.MeshStandardMaterial({
+      map: sockMaps.map,
+      normalMap: sockMaps.normalMap,
+      normalScale: new THREE.Vector2(0.45, 0.45),
+      roughness: 0.88,
+      metalness: 0.0,
+      skinning: true
+    });
+
+    // Bone references for interactive animation controller
     let rightArmBone = null;
     let rightForeArmBone = null;
     let rightHandBone = null;
@@ -1454,16 +1747,7 @@
 
     charRoot.traverse(child => {
       const bname = child.name || '';
-      if (/Hips$/i.test(bname)) hipsNode = child;
-      else if (/Spine2/i.test(bname)) spineNode = child;
-      else if (/LeftUpLeg$/i.test(bname)) leftUpLegBone = child;
-      else if (/RightUpLeg$/i.test(bname)) rightUpLegBone = child;
-      else if (/LeftLeg$/i.test(bname)) leftLegBone = child;
-      else if (/RightLeg$/i.test(bname)) rightLegBone = child;
-      else if (/LeftFoot$/i.test(bname)) leftFootBone = child;
-      else if (/RightFoot$/i.test(bname)) rightFootBone = child;
-      else if (/LeftForeArm/i.test(bname)) leftHandNode = child;
-      else if (/RightArm$/i.test(bname)) rightArmBone = child;
+      if (/RightArm$/i.test(bname)) rightArmBone = child;
       else if (/RightForeArm$/i.test(bname)) rightForeArmBone = child;
       else if (/RightHand$/i.test(bname)) rightHandBone = child;
       else if (/Head$/i.test(bname)) headBone = child;
@@ -1473,197 +1757,41 @@
       child.receiveShadow = true;
       child.frustumCulled = false;
 
-      const mat = child.material.clone();
-      const mname = child.name || '';
-
-      if (/Shirt/i.test(mname)) {
-        // Striped dress shirt matching reference photo
-        mat.map = shirtTex;
-        mat.color.set(0xffffff);
-        mat.roughness = 0.65;
-        mat.metalness = 0.02;
-        child.material = mat;
-      } else if (/Shorts/i.test(mname)) {
-        // Upper trousers seat & waist
-        mat.map = trousersTex;
-        mat.color.set(0xffffff);
-        mat.roughness = 0.68;
-        mat.metalness = 0.02;
-        child.material = mat;
-      } else if (/Socks/i.test(mname)) {
-        // Socks replaced with lower trousers fabric
-        mat.map = trousersTex;
-        mat.color.set(0xffffff);
-        mat.roughness = 0.68;
-        mat.metalness = 0.02;
-        child.material = mat;
-      } else if (/Shoes/i.test(mname)) {
-        // Hide original soccer shoes
-        child.visible = false;
-      } else if (/Body/i.test(mname)) {
+      if (/DressShirt|ShirtTrim/i.test(bname)) {
+        child.material = shirtMat;
+      } else if (/ShirtButtons/i.test(bname)) {
+        child.material = buttonMat;
+      } else if (/Trousers/i.test(bname)) {
+        child.material = trouserMat;
+      } else if (/BeltBuckle/i.test(bname)) {
+        child.material = buckleMat;
+      } else if (/Belt/i.test(bname)) {
+        child.material = beltMat;
+      } else if (/DressSocks/i.test(bname)) {
+        child.material = sockMat;
+      } else if (/DressShoes_Upper/i.test(bname)) {
+        child.material = shoeUpperMat;
+      } else if (/DressShoes_Sole/i.test(bname)) {
+        child.material = shoeSoleMat;
+      } else if (/Body/i.test(bname)) {
+        const mat = child.material.clone();
         mat.color.setRGB(skinRGB[0], skinRGB[1], skinRGB[2]);
         mat.roughness = 0.46;
         mat.metalness = 0.04;
         child.material = mat;
-      } else if (/Hair/i.test(mname)) {
+      } else if (/Hair/i.test(bname)) {
+        const mat = child.material.clone();
         mat.color.set(hairColorHex);
-        mat.roughness = 0.75;
+        mat.roughness = 0.74;
         child.material = mat;
-      } else if (/Eyelashes/i.test(mname)) {
+      } else if (/Eyelashes/i.test(bname)) {
+        const mat = child.material.clone();
         mat.color.set(0x0a0a0c);
         child.material = mat;
       }
     });
 
-    // -------------------------------------------------------------------------
-    // FULL-LENGTH TAILORED TROUSERS & PLEATS (Bone-Attached Over Knee Gaps)
-    // -------------------------------------------------------------------------
-    // Attaching tailored trouser sleeves directly to leg bones so they animate seamlessly:
-    [
-      { bone: leftUpLegBone, isLeft: true },
-      { bone: rightUpLegBone, isLeft: false }
-    ].forEach(({ bone, isLeft }) => {
-      if (!bone) return;
-      // Thigh Trouser Sleeve (Covers from hip down over knee)
-      const thighPant = new THREE.Mesh(
-        new THREE.CylinderGeometry(0.092, 0.078, 0.42, 16),
-        pantsMat
-      );
-      thighPant.position.set(0, 0.20, 0); // Positioned along bone axis
-      thighPant.castShadow = true;
-      bone.add(thighPant);
-    });
-
-    [
-      { bone: leftLegBone, isLeft: true },
-      { bone: rightLegBone, isLeft: false }
-    ].forEach(({ bone, isLeft }) => {
-      if (!bone) return;
-      // Shin & Lower Trouser Leg (Covers knee and calf completely down to shoe hem)
-      const shinPant = new THREE.Mesh(
-        new THREE.CylinderGeometry(0.078, 0.068, 0.42, 16),
-        pantsMat
-      );
-      shinPant.position.set(0, 0.20, 0); // Positioned along shin bone
-      shinPant.castShadow = true;
-      bone.add(shinPant);
-    });
-
-    // -------------------------------------------------------------------------
-    // CLASSIC FORMAL LEATHER DRESS SHOES (Derby / Oxford with Stacked Heel)
-    // -------------------------------------------------------------------------
-    [
-      { bone: leftFootBone, isLeft: true },
-      { bone: rightFootBone, isLeft: false }
-    ].forEach(({ bone, isLeft }) => {
-      if (!bone) return;
-      const shoeGroup = new THREE.Group();
-      shoeGroup.position.set(isLeft ? 0.015 : -0.015, -0.015, 0.065);
-
-      // Upper Leather Vamp & Quarter
-      const vamp = new THREE.Mesh(
-        new THREE.BoxGeometry(0.088, 0.068, 0.23),
-        shoeLeatherMat
-      );
-      vamp.position.set(0, 0.035, 0);
-      vamp.castShadow = true;
-
-      // Pointed / Tapered Toe Cap
-      const toeCap = new THREE.Mesh(
-        new THREE.CylinderGeometry(0.040, 0.044, 0.065, 12),
-        shoeLeatherMat
-      );
-      toeCap.rotation.x = Math.PI / 2;
-      toeCap.position.set(0, 0.024, 0.10);
-      toeCap.scale.set(1.0, 0.70, 1.0);
-
-      // Welt Sole (Firm welted edge around bottom)
-      const weltSole = new THREE.Mesh(
-        new THREE.BoxGeometry(0.094, 0.014, 0.24),
-        soleMat
-      );
-      weltSole.position.set(0, 0.007, 0.005);
-      weltSole.receiveShadow = true;
-
-      // Stacked Leather Heel
-      const heel = new THREE.Mesh(
-        new THREE.BoxGeometry(0.090, 0.024, 0.075),
-        soleMat
-      );
-      heel.position.set(0, -0.005, -0.075);
-
-      shoeGroup.add(vamp, toeCap, weltSole, heel);
-      bone.add(shoeGroup);
-    });
-
-    // -------------------------------------------------------------------------
-    // LEATHER BELT WITH METAL PRONG BUCKLE (From Reference Photo)
-    // -------------------------------------------------------------------------
-    if (hipsNode) {
-      const beltGroup = new THREE.Group();
-      beltGroup.position.set(0, 0.055, 0);
-
-      // Leather belt strap around waistline
-      const beltStrap = new THREE.Mesh(
-        new THREE.CylinderGeometry(0.162, 0.162, 0.042, 24),
-        beltLeatherMat
-      );
-      beltStrap.scale.set(1.12, 1.0, 0.88);
-
-      // Metal prong buckle centered on front waist (Z = +0.15m)
-      const buckleFrame = new THREE.Mesh(
-        new THREE.BoxGeometry(0.048, 0.044, 0.014),
-        buckleMat
-      );
-      buckleFrame.position.set(0, 0, 0.155);
-
-      const buckleProng = new THREE.Mesh(
-        new THREE.BoxGeometry(0.006, 0.032, 0.016),
-        buckleMat
-      );
-      buckleProng.position.set(0, 0, 0.160);
-
-      // Trouser belt loops
-      [-0.08, 0.08].forEach(lx => {
-        const loop = new THREE.Mesh(new THREE.BoxGeometry(0.012, 0.048, 0.008), pantsMat);
-        loop.position.set(lx, 0, 0.152);
-        beltGroup.add(loop);
-      });
-
-      beltGroup.add(beltStrap, buckleFrame, buckleProng);
-      hipsNode.add(beltGroup);
-    }
-
-    // -------------------------------------------------------------------------
-    // OPTIONAL OFFICE ACCESSORIES (Cuffs & Wristwatch)
-    // -------------------------------------------------------------------------
-    if (leftHandNode) {
-      const watchGroup = new THREE.Group();
-      watchGroup.position.set(0, 0.20, 0);
-
-      const strap = new THREE.Mesh(
-        new THREE.CylinderGeometry(0.038, 0.038, 0.024, 16),
-        beltLeatherMat
-      );
-      const watchCase = new THREE.Mesh(
-        new THREE.CylinderGeometry(0.014, 0.014, 0.008, 12),
-        new THREE.MeshStandardMaterial({ color: 0xd97706, metalness: 0.85, roughness: 0.2 })
-      );
-      watchCase.rotation.z = Math.PI / 2;
-      watchCase.position.set(-0.036, 0, 0);
-
-      const dial = new THREE.Mesh(
-        new THREE.CircleGeometry(0.012, 12),
-        new THREE.MeshBasicMaterial({ color: 0xffffff })
-      );
-      dial.rotation.y = -Math.PI / 2;
-      dial.position.set(-0.041, 0, 0);
-
-      watchGroup.add(strap, watchCase, dial);
-      leftHandNode.add(watchGroup);
-    }
-
-    // Rigged Animation Mixer & Controller
+    // Rigged Animation Mixer & Controller (Preserved untouched!)
     const mixer = new THREE.AnimationMixer(charRoot);
     characterMixers.push(mixer);
 
@@ -1700,17 +1828,15 @@
       }
     };
 
-    // Start with requested motion
-    const startClip = (anim && actions[anim]) ? anim : "Idle";
+    const startClip = (anim && actions[anim]) ? anim : (actions["Office_Idle"] ? "Office_Idle" : "Idle");
     charController.play(startClip, 0);
-    // Stagger phase so citizens are not synchronized
     mixer.update(Math.random() * 2.5);
 
     charRoot.userData = charController;
     return charController;
   }
 
-  // Populate All Citizens in Authentic Corporate Business Outfits (Matching Reference)
+  // Populate All 7 Citizens in Varied Indian Public-Service Office / Formal Citizen Outfits
   async function buildHumanCharacters() {
     await loadTurfCharacterModel();
 
@@ -1719,17 +1845,19 @@
       return;
     }
 
-    // Citizen 1: Kiosk 1 Occupant - Exact reference outfit: Candy-striped shirt, charcoal slacks, black oxfords
+    // Citizen 1: Kiosk 1 Occupant - Burgundy pinstripe white shirt, charcoal wool slacks & black oxfords
+    // Standing comfortably in front of Pod 01 screen (screen at Z=-0.572) performing touchscreen taps
     const user1 = createTurfPerson({
-      x: -4.6, z: 0.36, rotY: Math.PI, // Facing kiosk screen
+      x: -4.6, z: 0.06, rotY: Math.PI,
       height: 1.76,
-      shirtStripe: '#9f1239', // Burgundy candy pinstripe from reference
-      shirtBase: '#ffffff',
-      trouserColor: 0x475569, // Tailored charcoal slate trousers
-      shoeColor: 0x18181b,    // Polished black dress oxfords
-      skin: 0, // Light warm complexion from reference
-      hair: 0, // Ash brown / salt-and-pepper from reference
-      anim: "Idle",
+      shirtStyle: 'burgundy_pinstripe',
+      shirtBase: '#fcfaf7',
+      trouserColor: 0x44464b,
+      shoeColor: 0x16161a,
+      beltColor: 0x26160d,
+      skin: 0,
+      hair: 0,
+      anim: "Kiosk_Interact",
       pose: 'touching'
     });
     if (user1) {
@@ -1737,17 +1865,17 @@
       humanCharacters.push(user1);
     }
 
-    // Citizen 2: Kiosk 3 Occupant - Corporate executive in fine navy pinstripe shirt & dark slacks
+    // Citizen 2: Kiosk 3 Occupant - Crisp sky-blue Oxford shirt, navy trousers & brown leather shoes
     const user3 = createTurfPerson({
-      x: 1.6, z: 0.36, rotY: Math.PI, // Facing kiosk screen
+      x: 1.6, z: 0.08, rotY: Math.PI,
       height: 1.74,
-      shirtStripe: '#1e3a8a', // Deep navy pinstripe
-      shirtBase: '#f0f9ff',
-      trouserColor: 0x1e293b, // Deep indigo/black trousers
-      shoeColor: 0x151518, // Black dress oxfords
-      skin: 1, // Medium warm golden tone
-      hair: 2, // Dark hair
-      anim: "Idle",
+      shirtStyle: 'sky_oxford',
+      trouserColor: 0x1e293b,
+      shoeColor: 0x3b2214,
+      beltColor: 0x3b2214,
+      skin: 1,
+      hair: 2,
+      anim: "Kiosk_Interact",
       pose: 'touching'
     });
     if (user3) {
@@ -1755,17 +1883,17 @@
       humanCharacters.push(user3);
     }
 
-    // Citizen 3: Kiosk 4 Occupant - Senior professional in warm amber pinstripe shirt & slate slacks
+    // Citizen 3: Kiosk 4 Occupant - Senior professional in warm ivory poplin, taupe slacks & chestnut shoes
     const user4 = createTurfPerson({
-      x: 4.6, z: 0.36, rotY: Math.PI, // Facing kiosk screen
+      x: 4.6, z: 0.07, rotY: Math.PI,
       height: 1.74,
-      shirtStripe: '#b45309', // Amber-bronze pinstripe
-      shirtBase: '#fefce8',
-      trouserColor: 0x334155, // Slate grey trousers
-      shoeColor: 0x271911, // Cordovan dark brown dress shoes
-      skin: 4, // Deep warm skin
-      hair: 3, // Silver hair
-      anim: "Idle",
+      shirtStyle: 'ivory_poplin',
+      trouserColor: 0x57534e,
+      shoeColor: 0x2c1a10,
+      beltColor: 0x2c1a10,
+      skin: 4,
+      hair: 3,
+      anim: "Kiosk_Interact",
       pose: 'touching'
     });
     if (user4) {
@@ -1773,17 +1901,17 @@
       humanCharacters.push(user4);
     }
 
-    // Citizen 4: Waiting Bench Citizen - Business professional on phone
+    // Citizen 4: Waiting Bench Citizen - Seated upright on bench pad (X=-5.34, Z=2.5)
     const waiter = createTurfPerson({
-      x: -5.2, z: 2.5, rotY: Math.PI / 2,
+      x: -5.34, z: 2.5, rotY: Math.PI / 2,
       height: 1.76,
-      shirtStripe: '#475569',
-      shirtBase: '#f8fafc',
-      trouserColor: 0x1e293b,
+      shirtStyle: 'micro_check',
+      trouserColor: 0x334155,
       shoeColor: 0x18181b,
+      beltColor: 0x1c1917,
       skin: 2,
       hair: 1,
-      anim: "Keeper Idle", // Seated posture
+      anim: "Seated_Bench",
       pose: 'sitting'
     });
     if (waiter) {
@@ -1791,17 +1919,18 @@
       humanCharacters.push(waiter);
     }
 
-    // Citizen 5: UIDAI Vestibule Officer in Official Navy Business Uniform
+    // Citizen 5: UIDAI Helpdesk / Vestibule Officer - Calm upright standing posture
     const assistant = createTurfPerson({
       x: 5.5, z: 2.4, rotY: -Math.PI * 0.72,
       height: 1.80,
-      shirtStripe: '#1e3a8a',
-      shirtBase: '#dbeafe', // Officer sky blue base
-      trouserColor: 0x09090b, // Crisp black uniform slacks
-      shoeColor: 0x09090b, // Polished black uniform shoes
+      shirtStyle: 'officer_slate',
+      trouserColor: 0x14161a,
+      shoeColor: 0x101012,
+      beltColor: 0x121215,
+      buckleColor: 0xeab308,
       skin: 1,
       hair: 2,
-      anim: "Idle",
+      anim: "Office_Idle",
       pose: 'standing'
     });
     if (assistant) {
@@ -1809,17 +1938,18 @@
       humanCharacters.push(assistant);
     }
 
-    // Citizen 6: Dynamic Walking Citizen 1 - Commuter in rose-lavender striped business shirt
+    // Citizen 6: Dynamic Walking Citizen 1 - Casual upright commuter walk
     const walker1 = createTurfPerson({
       x: -2.0, z: 4.8, rotY: 0,
       height: 1.74,
-      shirtStripe: '#6b21a8', // Purple/lavender pinstripe
-      shirtBase: '#faf5ff',
-      trouserColor: 0x334155, // Charcoal trousers
-      shoeColor: 0x151518,
+      shirtStyle: 'navy_pinstripe',
+      shirtBase: '#f8fafc',
+      trouserColor: 0x3f434a,
+      shoeColor: 0x28170e,
+      beltColor: 0x28170e,
       skin: 3,
       hair: 1,
-      anim: "Walking",
+      anim: "Office_Walking",
       pose: 'walking',
       speed: 0.85,
       path: [
@@ -1835,17 +1965,17 @@
       humanCharacters.push(walker1);
     }
 
-    // Citizen 7: Dynamic Walking Citizen 2 - Commuter in emerald pinstripe shirt & dark slacks
+    // Citizen 7: Dynamic Walking Citizen 2 - Pastel steel oxford shirt & deep navy slacks
     const walker2 = createTurfPerson({
       x: 3.2, z: 1.6, rotY: 0,
       height: 1.68,
-      shirtStripe: '#047857', // Emerald pinstripe
-      shirtBase: '#f0fdf4',
-      trouserColor: 0x0f172a, // Black trousers
-      shoeColor: 0x151518,
+      shirtStyle: 'steel_oxford',
+      trouserColor: 0x1b2436,
+      shoeColor: 0x161618,
+      beltColor: 0x18181b,
       skin: 1,
       hair: 2,
-      anim: "Walking",
+      anim: "Office_Walking",
       pose: 'walking',
       speed: 0.75,
       path: [
@@ -1863,12 +1993,12 @@
 
   // Skeletal Motion & Bipedal Path Updates
   function updateHumanAnimations(elapsed, delta = 0.016) {
-    // 1. Advance Skeletal Rig Mixers
+    // 1. Advance Skeletal Rig Mixers (drives Office_Idle, Kiosk_Interact, Seated_Bench, Office_Walking smoothly)
     for (let i = 0; i < characterMixers.length; i++) {
       characterMixers[i].update(delta);
     }
 
-    // 2. Waypoint Following for Walking Citizens & Kiosk Interaction
+    // 2. Waypoint Following for Walking Citizens & Gentle Weight Shifts for Stationary Citizens
     humanCharacters.forEach(ctrl => {
       if (!ctrl || !ctrl.root) return;
       const root = ctrl.root;
@@ -1894,35 +2024,16 @@
           while (angleDiff > Math.PI) angleDiff -= Math.PI * 2;
           root.rotation.y += angleDiff * 0.12;
 
-          ctrl.play("Walking", 0.3, 0.95);
+          ctrl.play(ctrl.actions["Office_Walking"] ? "Office_Walking" : "Walking", 0.3, 0.95);
         }
       } else if (ctrl.pose === 'touching') {
-        // Face directly toward the kiosk screen (-Z direction) with subtle lifelike weight shifts
-        root.rotation.y = Math.PI + Math.sin(elapsed * 0.65 + (root.position.x * 1.5)) * 0.025;
-
-        // 1. Head looks slightly downward and forward directly at the touchscreen (Y ~ 1.385m)
-        if (ctrl.headBone) {
-          ctrl.headBone.rotation.x = -0.22 + Math.sin(elapsed * 0.5 + ctrl.tapPhase) * 0.03;
-          ctrl.headBone.rotation.y = Math.sin(elapsed * 0.4 + ctrl.tapPhase) * 0.04;
-        }
-
-        // 2. Right Arm reaches forward and taps the interactive touchscreen
-        if (ctrl.rightArmBone) {
-          const tapCycle = Math.sin(elapsed * 1.6 + ctrl.tapPhase);
-          ctrl.rightArmBone.rotation.x = -0.95 + Math.sin(elapsed * 0.8 + ctrl.tapPhase) * 0.06;
-          ctrl.rightArmBone.rotation.y = 0.28;
-          ctrl.rightArmBone.rotation.z = -0.42;
-
-          if (ctrl.rightForeArmBone) {
-            ctrl.rightForeArmBone.rotation.x = -0.62 + Math.max(0, tapCycle) * 0.18;
-            ctrl.rightForeArmBone.rotation.y = 0.35;
-          }
-
-          if (ctrl.rightHandBone) {
-            ctrl.rightHandBone.rotation.x = -0.15 + tapCycle * 0.12;
-            ctrl.rightHandBone.rotation.z = 0.10;
-          }
-        }
+        ctrl.play(ctrl.actions["Kiosk_Interact"] ? "Kiosk_Interact" : "Office_Idle", 0.3, 1.0);
+        // Subtle natural posture sway while facing kiosk screen (-Z)
+        root.rotation.y = Math.PI + Math.sin(elapsed * 0.55 + ctrl.tapPhase) * 0.015;
+      } else if (ctrl.pose === 'sitting') {
+        ctrl.play(ctrl.actions["Seated_Bench"] ? "Seated_Bench" : "Office_Idle", 0.3, 1.0);
+      } else if (ctrl.pose === 'standing') {
+        ctrl.play(ctrl.actions["Office_Idle"] ? "Office_Idle" : "Idle", 0.3, 1.0);
       }
     });
   }
